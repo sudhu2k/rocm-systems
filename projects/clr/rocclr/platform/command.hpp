@@ -717,6 +717,9 @@ class TwoMemoryArgsCommand : public Command {
   bool validatePeerMemory();
 };
 
+//! Allows the memory's P2P agents to access it, once, when another device first uses it.
+bool AllowPeerAccessOnce(Memory& memory);
+
 /*!  \brief     A generic read memory command.
  *
  *   \details   Used for operations on both buffers and images. Backends
@@ -1371,15 +1374,8 @@ class BatchCopyMemoryCommand : public Command {
   //! Return the number of copy operations in the batch
   size_t count() const { return copyOps_.size(); }
 
-  //! Validate peer memory access for all operations
-  bool validatePeerMemory() const {
-    for (const auto& op : copyOps_) {
-      if (op.srcMemory == nullptr || op.dstMemory == nullptr) {
-        return false;
-      }
-    }
-    return true;
-  }
+  //! Allows peer access to every source and destination, as TwoMemoryArgsCommand does
+  bool validatePeerMemory();
 };
 
 /*! \brief  A batch copy memory command for multiple pitched buffer-to-buffer box copies
@@ -1414,6 +1410,9 @@ class BatchCopyMemoryRectCommand : public Command {
   void submit(device::VirtualDevice& device) override { device.SubmitBatchCopyMemoryRect(*this); }
 
   const std::vector<BatchCopyRectOp>& CopyOps() const { return copy_ops_; }
+
+  //! Allows peer access to every source and destination, as TwoMemoryArgsCommand does
+  bool validatePeerMemory();
 
  private:
   std::vector<BatchCopyRectOp> copy_ops_;  //!< Vector of box copy operations

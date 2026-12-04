@@ -581,6 +581,44 @@ bool OneMemoryArgCommand::validateMemory() {
   return true;
 }
 
+bool AllowPeerAccessOnce(Memory& memory) {
+  const std::vector<Device*>& devices = memory.getContext().devices();
+  if (memory.isArena() || devices.size() != 1) {
+    return true;
+  }
+  device::Memory* mem = memory.getDeviceMemory(*devices[0]);
+  if (mem == nullptr || mem->getAllowedPeerAccess()) {
+    return true;
+  }
+  bool status = devices[0]->deviceAllowAccess(reinterpret_cast<void*>(mem->originalDeviceAddress()));
+  mem->setAllowedPeerAccess(true);
+  return status;
+}
+
+bool BatchCopyMemoryCommand::validatePeerMemory() {
+  if (!queue()->device().settings().rocr_backend_) {
+    return true;
+  }
+  bool accessAllowed = true;
+  for (const BatchCopyOp& op : copyOps_) {
+    accessAllowed &= AllowPeerAccessOnce(*op.srcMemory);
+    accessAllowed &= AllowPeerAccessOnce(*op.dstMemory);
+  }
+  return accessAllowed;
+}
+
+bool BatchCopyMemoryRectCommand::validatePeerMemory() {
+  if (!queue()->device().settings().rocr_backend_) {
+    return true;
+  }
+  bool accessAllowed = true;
+  for (const BatchCopyRectOp& op : copy_ops_) {
+    accessAllowed &= AllowPeerAccessOnce(*op.src_memory);
+    accessAllowed &= AllowPeerAccessOnce(*op.dst_memory);
+  }
+  return accessAllowed;
+}
+
 bool TwoMemoryArgsCommand::validatePeerMemory() {
   bool accessAllowed = true;
   amd::Device* queue_device = &queue()->device();
@@ -594,22 +632,8 @@ bool TwoMemoryArgsCommand::validatePeerMemory() {
   // Crr_dev = other| Allow access will be called for dst and src memory|
   // --------------------------------------------------------------------
   if (queue_device->settings().rocr_backend_) {
-    const std::vector<Device*>& srcDevices = memory1_->getContext().devices();
-    const std::vector<Device*>& dstDevices = memory2_->getContext().devices();
-    // explicit allow access is needed for P2P access
-    device::Memory* mem1 = memory1_->getDeviceMemory(*srcDevices[0]);
-    if (!memory1_->isArena() && !mem1->getAllowedPeerAccess() && srcDevices.size() == 1) {
-      void* src = reinterpret_cast<void*>(mem1->originalDeviceAddress());
-      accessAllowed = srcDevices[0]->deviceAllowAccess(src);
-      mem1->setAllowedPeerAccess(true);
-    }
-
-    device::Memory* mem2 = memory2_->getDeviceMemory(*dstDevices[0]);
-    if (!memory2_->isArena() && !mem2->getAllowedPeerAccess() && dstDevices.size() == 1) {
-      void* dst = reinterpret_cast<void*>(mem2->originalDeviceAddress());
-      accessAllowed &= dstDevices[0]->deviceAllowAccess(dst);
-      mem2->setAllowedPeerAccess(true);
-    }
+    accessAllowed = AllowPeerAccessOnce(*memory1_);
+    accessAllowed &= AllowPeerAccessOnce(*memory2_);
   }
   return accessAllowed;
 }

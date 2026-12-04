@@ -387,7 +387,6 @@ bool DmaBlitManager::CopyBufferRectBatch(const std::vector<amd::BatchCopyRectOp>
   std::vector<RectGroup> rect_groups;
 
   const hsa_agent_t cpu_agent = dev().getCpuAgent();
-  const hsa_agent_t backend_device = dev().getBackendDevice();
 
   gpu().releaseGpuMemoryFence(kSkipCpuWait);
 
@@ -398,12 +397,7 @@ bool DmaBlitManager::CopyBufferRectBatch(const std::vector<amd::BatchCopyRectOp>
         gpuMem(*op.dst_memory->getDeviceMemory(*op.dst_memory->getContext().devices()[0]));
     hsa_agent_t src_agent = src_memory.getOwningAgent();
     hsa_agent_t dst_agent = dst_memory.getOwningAgent();
-    // Peer copies run on this device's SDMA engines, matching the linear batch.
-    if (src_agent.handle != dst_agent.handle && src_agent.handle != cpu_agent.handle &&
-        dst_agent.handle != cpu_agent.handle) {
-      dst_agent = (src_agent.handle == backend_device.handle) ? dst_agent : src_agent;
-      src_agent = backend_device;
-    }
+    // Peer copies run on the source GPU's SDMA engines, matching rocrCopyBuffer.
 
     address src_base = reinterpret_cast<address>(src_memory.getDeviceMemory());
     address dst_base = reinterpret_cast<address>(dst_memory.getDeviceMemory());
@@ -758,9 +752,6 @@ bool DmaBlitManager::submitCopyBatch(const std::vector<amd::BatchCopyOp>& copyOp
   std::vector<hsa_amd_memory_copy_op_t> hsaCopyOps;
   hsaCopyOps.reserve(copyOps.size());
 
-  hsa_agent_t cpuAgent = dev().getCpuAgent();
-  hsa_agent_t backendDevice = dev().getBackendDevice();
-
   for (const auto& op : copyOps) {
     const Memory& srcMem = gpuMem(*op.srcMemory->getDeviceMemory(
         *op.srcMemory->getContext().devices()[0]));
@@ -774,16 +765,8 @@ bool DmaBlitManager::submitCopyBatch(const std::vector<amd::BatchCopyOp>& copyOp
     hsa_agent_t srcAgent = srcMem.getOwningAgent();
     hsa_agent_t dstAgent = dstMem.getOwningAgent();
 
-    // Normalize agents to ensure the calling device's SDMA engines are used,
-    // matching the rocrCopyBuffer agent selection logic.
-    if (srcAgent.handle != dstAgent.handle &&
-        srcAgent.handle != cpuAgent.handle && dstAgent.handle != cpuAgent.handle) {
-      // P2P: force calling device's backend as src_agent, peer as dst_agent.
-      // ROCr selects copy_agent from src_agent, so this ensures the calling
-      // device's SDMA engines are used.
-      dstAgent = (srcAgent.handle == backendDevice.handle) ? dstAgent : srcAgent;
-      srcAgent = backendDevice;
-    }
+    // Peer copies keep the owners as agents, so they run on the source GPU's SDMA
+    // engines, matching rocrCopyBuffer.
 
     hsa_amd_memory_copy_op_t hsaOp = {};
     hsaOp.version = HSA_AMD_MEMORY_COPY_OP_VERSION;
@@ -846,10 +829,10 @@ bool DmaBlitManager::rocrCopyBufferBatch(const std::vector<hsa_amd_memory_copy_o
   const size_t heldMark = gpu().Barriers().HeldSignalCount();
   hsa_agent_t cpuAgent = dev().getCpuAgent();
 
-  // Group ops by engine type so each engine group gets its own completion signal.
-  // Only SdmaD2H(1), SdmaH2D(2), SdmaD2D(3) are used; size must cover max index + 1.
-  constexpr size_t kNumCopyOpBins = HwQueueEngine::SdmaD2D + 1;
-  std::vector<hsa_amd_memory_copy_op_t> engineOps[kNumCopyOpBins];
+  // Group ops by engine type and src_agent so each group gets its own completion signal.
+  // Every op emitted for a group takes one src_agent, and peer copies from different source
+  // GPUs run on different GPUs' engines.
+  std::map<std::pair<uint32_t, uint64_t>, std::vector<hsa_amd_memory_copy_op_t>> engineOps;
   // Ops with a wait or signal are submitted as-is; merging would change their scope.
   std::vector<std::pair<HwQueueEngine, hsa_amd_memory_copy_op_t>> waitSignalOps;
 
@@ -867,7 +850,7 @@ bool DmaBlitManager::rocrCopyBufferBatch(const std::vector<hsa_amd_memory_copy_o
       waitSignalOps.emplace_back(engine, op);
       continue;
     }
-    engineOps[engine].push_back(op);
+    engineOps[{engine, op.src_agent.handle}].push_back(op);
   }
 
   // Capture wait events once before dispatching any groups.
@@ -881,7 +864,7 @@ bool DmaBlitManager::rocrCopyBufferBatch(const std::vector<hsa_amd_memory_copy_o
   // Submit each non-empty engine group as a separate batch with its own signal.
   // Within each group, ops are grouped by type (SWAP and each INDIRECT mode
   // each become one multi-entry op; see the bucket declarations below).
-  // LINEAR ops share one src_agent per engine group.
+  // LINEAR ops share one src_agent per group.
   // SdmaD2D only: same (src, size) with multiple dsts → BROADCAST.
   // Remaining LINEAR ops → one MULTI or LINEAR.
   hsa_status_t status = HSA_STATUS_SUCCESS;
@@ -893,9 +876,13 @@ bool DmaBlitManager::rocrCopyBufferBatch(const std::vector<hsa_amd_memory_copy_o
     const size_t chunk = std::max<size_t>(gpu().Barriers().MaxUnsubmittedSignals(), 1);
     for (size_t first = 0; first < finalOps.size(); first += chunk) {
       const size_t last = std::min(finalOps.size(), first + chunk);
+      // The ops of one batch call share a completion signal, which ROCr decrements once per op.
+      const hsa_signal_t chunk_signal =
+          gpu().Barriers().ActiveSignal(static_cast<hsa_signal_value_t>(last - first),
+                                        gpu().timestamp());
+      groupSignals.push_back(gpu().Barriers().GetLastSignal());
       for (size_t i = first; i < last; ++i) {
-        finalOps[i].completion_signal = gpu().Barriers().ActiveSignal(1, gpu().timestamp());
-        groupSignals.push_back(gpu().Barriers().GetLastSignal());
+        finalOps[i].completion_signal = chunk_signal;
       }
 
       for (size_t i = first; i < last; ++i) {
@@ -959,30 +946,23 @@ bool DmaBlitManager::rocrCopyBufferBatch(const std::vector<hsa_amd_memory_copy_o
                                        wait_events.size(), wait_events.data());
 
       if (status != HSA_STATUS_SUCCESS) {
-        for (size_t s = first; s < last; ++s) {
-          gpu().Barriers().ResetCurrentSignal();
-        }
+        gpu().Barriers().ResetCurrentSignal();
         LogPrintfError("HSA batch copy failed with code %d for engine %d", status, engine);
         // The next dispatch waits on the submitted chunks on the GPU; holds stay until then
-        groupSignals.resize(groupSignals.size() - (last - first));
+        groupSignals.pop_back();
         for (auto* sig : groupSignals) {
           gpu().Barriers().AddExternalSignal(sig);
         }
         return false;
       }
       // Later acquisitions must not rearm these before the final barrier waits on them.
-      for (size_t s = groupSignals.size() - (last - first); s < groupSignals.size(); ++s) {
-        gpu().Barriers().HoldSignal(groupSignals[s]);
-      }
+      gpu().Barriers().HoldSignal(groupSignals.back());
     }
     return true;
   };
 
-  for (uint32_t e = 0; e < kNumCopyOpBins; ++e) {
-    auto& ops = engineOps[e];
-    if (ops.empty()) continue;
-
-    HwQueueEngine engine = static_cast<HwQueueEngine>(e);
+  for (auto& [group_key, ops] : engineOps) {
+    HwQueueEngine engine = static_cast<HwQueueEngine>(group_key.first);
 
     struct BcastKey {
       const void* src;
@@ -1140,7 +1120,25 @@ bool DmaBlitManager::rocrCopyBufferBatch(const std::vector<hsa_amd_memory_copy_o
       }
     }
 
-    if (linear_pending.srcs.size() > 1) {
+    // ROCr spreads the entries of a multi-entry op over the copy agent's engines. For a peer
+    // copy only the engine of the link to the destination reaches full bandwidth, and a scalar
+    // op runs on that engine.
+    const bool peer_linear = std::any_of(
+        linear_pending.dst_agents.begin(), linear_pending.dst_agents.end(),
+        [&](const hsa_agent_t& agent) { return agent.handle != linear_src_agent.handle; });
+    if (engine == HwQueueEngine::SdmaD2D && peer_linear) {
+      for (size_t i = 0; i < linear_pending.srcs.size(); ++i) {
+        hsa_amd_memory_copy_op_t linear = {};
+        linear.version = HSA_AMD_MEMORY_COPY_OP_VERSION;
+        linear.type = HSA_AMD_MEMORY_COPY_OP_LINEAR;
+        linear.src = linear_pending.srcs[i];
+        linear.src_agent = linear_src_agent;
+        linear.dst = linear_pending.dsts[i];
+        linear.dst_agent = linear_pending.dst_agents[i];
+        linear.size = linear_pending.sizes[i];
+        finalOps.push_back(linear);
+      }
+    } else if (linear_pending.srcs.size() > 1) {
       multiStore.push_back(std::move(linear_pending));
       auto& stored = multiStore.back();
 

@@ -3010,6 +3010,13 @@ static hipError_t EnqueueBatchCommands(std::vector<std::vector<Operation>>& oper
     if (batch_cmd == nullptr) {
       return hipErrorOutOfMemory;
     }
+    if constexpr (std::is_same_v<Command, amd::BatchCopyMemoryCommand> ||
+                  std::is_same_v<Command, amd::BatchCopyMemoryRectCommand>) {
+      if (!batch_cmd->validatePeerMemory()) {
+        batch_cmd->release();
+        return hipErrorInvalidValue;
+      }
+    }
 
     batch_cmd->enqueue();
     if (!is_async) {
