@@ -4832,10 +4832,10 @@ uint32_t Device::SdmaEngineAllocator::AllocateEngine(VirtualGPU* vgpu, HwQueueEn
   // slots, which ROCr refuses to drive a P2P copy on. The engines it does accept
   // for an inter-GPU copy are the ones reported for the peer direction, so use
   // those as the valid set instead. That query only lists engines which are idle
-  // at the time of the call, so keep the union per peer to stay correct once all
-  // of them are busy.
+  // at the time of the call, so keep the union per (copy agent, peer) pair to stay
+  // correct once all of them are busy.
   if (is_inter_gpu) {
-    uint32_t& peer_engine_mask = peer_engine_mask_[peerAgent.handle];
+    uint32_t& peer_engine_mask = peer_engine_mask_[{copyAgent.handle, peerAgent.handle}];
     peer_engine_mask |= freeEngineMask;
     if (peer_engine_mask != 0) {
       validEngineMask = peer_engine_mask;

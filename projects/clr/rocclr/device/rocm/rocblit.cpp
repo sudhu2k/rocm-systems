@@ -619,12 +619,12 @@ bool DmaBlitManager::rocrCopyBuffer(address dst, hsa_agent_t& dstAgent, const_ad
       copyAgent = srcAgent;
       peerAgent = dstAgent;
     } else {
-      // For P2P, always use the backendDevice as the copy agent. ROCr selects the
-      // SDMA engine from the src_agent, so we place backendDevice there.
-      // peerAgent must be the peer
+      // For P2P, the GPU that owns the source is the copy agent. ROCr runs the copy on the
+      // src_agent's SDMA engine; on the destination's engine it becomes remote reads, and
+      // reads from several peers into one GPU fall well short of the links' combined bandwidth.
       engine = HwQueueEngine::SdmaP2P;
-      copyAgent = dev().getBackendDevice();
-      peerAgent = (srcAgent.handle == copyAgent.handle) ? dstAgent : srcAgent;
+      copyAgent = srcAgent;
+      peerAgent = dstAgent;
       forceSDMA = true;
     }
   }
